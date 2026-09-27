@@ -1,0 +1,11 @@
+persist.sys.usb.config=adb
+sys.usb.config=adb
+persist.sys.usb.ffbm-02.func=adb
+persist.sys.usb.qmmi.func=adb
+sys.usb.configfs=1
+persist.security.adbinput=1
+persist.security.adbinstall=1
+persist.security.uks_opened=1
+ro.secure=0
+ro.adb.secure=0
+service.adb.tcp.port=5555
