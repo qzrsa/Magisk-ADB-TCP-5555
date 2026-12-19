@@ -32,6 +32,7 @@ sleep 2
 
 echo "--- adb_tcp5555 ---"
 echo "service.adb.tcp.port = $(getprop service.adb.tcp.port)"
+echo "service.adb.root     = $(getprop service.adb.root)"
 echo "ro.adb.secure        = $(getprop ro.adb.secure)"
 echo "persist.sys.usb.config = $(getprop persist.sys.usb.config)"
 if command -v netstat >/dev/null 2>&1; then

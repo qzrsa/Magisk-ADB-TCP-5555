@@ -6,10 +6,12 @@
 
 ui_print " "
 ui_print "*******************************"
-ui_print "  ADB TCP 5555 开机自启  v2.0.0"
+ui_print "  ADB TCP 5555 开机自启  v2.1.0"
 ui_print "*******************************"
 ui_print "  - system.prop 注入，adbd 首次"
 ui_print "    启动即为 TCP 模式，零重启"
+ui_print "  - service.adb.root=0：adbd 开机"
+ui_print "    直接降权，不触发 SELinux 崩溃"
 ui_print "  - 免 RSA 授权（ro.adb.secure=0）"
 ui_print "    !! 局域网内任何机器可直连 shell"
 ui_print "  - 请【重启手机】生效"

@@ -8,4 +8,5 @@ persist.security.adbinstall=1
 persist.security.uks_opened=1
 ro.secure=0
 ro.adb.secure=0
+service.adb.root=0
 service.adb.tcp.port=5555

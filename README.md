@@ -2,7 +2,7 @@
 
 Magisk 模块：**开机自动让 `adbd` 监听 5555 端口**，免去每次重连都要插线跑一遍 `adb tcpip 5555`。
 
-**[下载最新版](https://github.com/qzrsa/Magisk-ADB-TCP-5555/releases/latest)** · 当前版本 **v2.0.0**
+**[下载最新版](https://github.com/qzrsa/Magisk-ADB-TCP-5555/releases/latest)** · 当前版本 **v2.1.0**
 
 ![release](https://img.shields.io/github/v/release/qzrsa/Magisk-ADB-TCP-5555?label=release)
 ![license](https://img.shields.io/github/license/qzrsa/Magisk-ADB-TCP-5555)
@@ -11,7 +11,7 @@ Magisk 模块：**开机自动让 `adbd` 监听 5555 端口**，免去每次重�
 | | |
 |---|---|
 | 适用 | Magisk 20.4+ / KernelSU / APatch |
-| 实现 | 纯 `system.prop` 属性注入，adbd 首次启动即为 TCP 模式，**全程零重启** |
+| 实现 | 纯 `system.prop` 属性注入，adbd 首次启动即为 TCP 模式，**全程零重启**（`service.adb.root=0` 避免首启崩溃） |
 | 传输 | **明文 TCP**，无加密、默认免认证 |
 | 副作用 | 无。USB 调试连接不受影响（不会因重启 adbd 而断开） |
 
@@ -23,9 +23,10 @@ Magisk 模块：**开机自动让 `adbd` 监听 5555 端口**，免去每次重�
 ## 特性
 
 - **零重启**：不需要 `stop adbd` / `ctl.restart adbd`，开机后 adbd 天生就是 TCP 模式
+- **首启不崩**（v2.1.0）：`service.adb.root=0` 让 adbd 直接降权为 shell 运行，不会去碰 `u:r:su:s0`，避开三星原厂 SELinux 的 `setcon` 拒绝导致的 `adbd` 开机 SIGABRT
 - **无权限依赖**：开机主链路不依赖 init 服务控制接口，不依赖任何 SELinux 放行规则
 - **免 RSA 授权**（默认开，可删两行关闭）：任何电脑 `adb connect` 后无需在手机上点"允许调试"
-- **兜底复检**：开机后自动查一次端口，仅在异常时才介入（正常情况不打扰）
+- **兜底复检**（v2.1.0 起为多轮）：开机完成后在约 +5 / +20 / +45 / +75 / +105 秒各复核一次端口，全部异常才介入（最多补救两次）；正常路径不打扰，日志仍只有三行
 - **运行日志**：`/data/adb/modules/adb_tcp5555/adb_tcp.log`
 - **免重启重应用**：管理器模块卡片的「操作」按钮（需 Magisk 27+）
 - **卸载清理**：卸载自动还原为纯 USB 模式
@@ -55,6 +56,36 @@ on property:service.adb.tcp.port=*
 | 权限依赖 | 需 `ctl.restart adbd` 或 `stop/start` 放行 | 无，纯属性写入 |
 | 稳定性来源 | 靠重试循环兜 | 属性本身在开机早期就位 |
 
+### v2.1.0：为什么必须加 `service.adb.root=0`
+
+旧版（v2.0.0，含社区原版 `adbd_tcpip_unsec`）只写了 `ro.secure=0`，在这台三星 OneUI 14 上**每次开机第一个 `adbd` 都会崩一次**：
+
+```
+F/adbd: main.cpp:166] Could not set SELinux context
+F/libc: Fatal signal 6 (SIGABRT) ... pid: 2069, name: adbd
+avc: denied { setcurrent } for comm="adbd" scontext=u:r:adbd:s0 ... permissive=0
+```
+
+原因在 adbd 的降权判定（AOSP `daemon/main.cpp`）：
+
+```
+drop = ro_secure;                               // ro.secure=0 → drop=false
+if (ro_debuggable && service.adb.root == "1") drop = false;
+if (service.adb.root == "0")                 drop = true;   // adb unroot 显式降权
+```
+
+开机瞬间 `service.adb.root` 为空，adbd 以为要保留 root，于是 `selinux_android_setcon("u:r:su:s0")`；三星原厂策略不允许 `adbd` 域 `setcurrent` 到 `su`，adbd 直接 abort（死前会顺手把 `service.adb.root` 写成 `0`，所以第二个 `adbd` 才能降权活下来）。这等于每次开机都在赌「init 会不会把崩溃的 adbd 再拉起来」。
+
+v2.1.0 在 `system.prop` 里显式写 `service.adb.root=0`：adbd 首次启动即走 `drop=true` 分支，不 `setcon`、不崩溃、不产生 tombstone。
+
+### 另一个坑：并非所有 ROM 都有 `service.adb.tcp.port` 触发器
+
+上面的 `on property:service.adb.tcp.port=* → restart adbd` 是 AOSP 通用 `init.rc` 的内容。**这台三星 SCG23（OneUI 14）ROM 里没有**（`init.rc` / `init.usb.rc` / `init.qcom.usb.rc` 全盘 grep 无命中，只有 `plat_property_contexts` 里有属性名）。也就是说：
+
+- adbd 只有在**启动那一刻**读到 `service.adb.tcp.port=5555` 才会开 TCP；之后补写属性不会把 adbd 拉回来；
+- 开机过程中三星 `UsbDeviceManager` 还会在 `boot_completed` 时重配 USB（`setUsbConfig(none)` → `setUsbConfig(sec_charging,adb)`），adbd 被 stop/start 一次；
+- 所以 `service.sh` 的兜底复检必须**多轮**（WiFi 往往开机 20 秒后才拿到 IP，单次 +5 秒的检查太早），异常时自动补救。
+
 ### 实测实据
 
 在一台 Galaxy Z Fold5（OneUI 14 / Android 14 / Magisk 30.6）上：
@@ -71,13 +102,13 @@ tcp6  0  0  [::]:5555  [::]:*  LISTEN
 
 `ro.boottime.adbd` 是**只读**属性且只记录 adbd **首次**启动时间。开机 14 小时后它仍停在 10.09 秒 —— 说明 adbd 在整个开机周期内**一次都没被重启过**，而 5555 端口一直在监听。
 
-本模块的属性组合参考了社区模块 `adbd_tcpip_unsec`，两者 `system.prop` 语义逐行一致；差异只在工程化外围（兜底复检 / 日志 / 操作按钮 / 卸载清理）。
+本模块的属性组合参考了社区模块 `adbd_tcpip_unsec`，v2.0.0 与其 `system.prop` 语义逐行一致，v2.1.0 额外补了 `service.adb.root=0`（原版无此行，同样会在三星原厂 SELinux 上首启崩溃）；差异还在工程化外围（多轮兜底复检 / 日志 / 操作按钮 / 卸载清理）。
 
 ---
 
 ## 安装
 
-1. 从 [Releases](https://github.com/qzrsa/Magisk-ADB-TCP-5555/releases/latest) 下载 `adb_tcp5555-v2.0.0.zip`
+1. 从 [Releases](https://github.com/qzrsa/Magisk-ADB-TCP-5555/releases/latest) 下载 `adb_tcp5555-v2.1.0.zip`
 2. Magisk / KernelSU / APatch 管理器 → 模块 → 从本地安装 → 选择该 zip
 3. **重启手机**（`system.prop` 只在 post-fs-data 阶段注入）
 
@@ -108,11 +139,15 @@ tcp6  0  0  [::]:5555  [::]:*  LISTEN
 ```console
 $ cat /data/adb/modules/adb_tcp5555/adb_tcp.log
 2026-09-27 10:12:03 ===== service.sh 启动 =====
-2026-09-27 10:12:25 prop: service.adb.tcp.port=5555 ro.adb.secure=0 usb.config=adb
-2026-09-27 10:12:25 OK: tcp:5555 已监听（adbd 首次启动即为 TCP 模式，本次未重启 adbd）
+2026-09-27 10:12:20 prop: service.adb.tcp.port=5555 service.adb.root=0 ro.adb.secure=0 usb.config=adb adbd=[2377]
+2026-09-27 10:13:08 OK: tcp:5555 已监听（adbd 首次启动即为 TCP 模式，本次未重启 adbd）
 ```
 
-正常开机应只有这三行。出现 `WARN: 5555 未监听，执行补救` 说明 `system.prop` 没生效，进入下文[排错](#排错)。
+正常开机只有这三行（`service.sh` 会在约 +5 / +20 / +45 / +75 / +105 秒各静默复核一次，都正常才在最后一轮写下 `OK` 并退出）。出现以下日志说明出过异常：
+
+- `INFO: 复核 tcp:5555 未监听 ...`：某一轮没查到端口，继续观察；
+- `OK: ...（复核期间曾异常，最终已恢复，本次未重启 adbd）`：中途异常、最后自愈；
+- `WARN: 5555 未监听，执行补救（第 N 次）`：多轮都没起来，脚本自动重启 adbd（最多两次）—— 说明 `system.prop` 没生效，进入下文[排错](#排错)。
 
 ---
 
@@ -131,16 +166,18 @@ Magisk 在 post-fs-data 阶段用 `resetprop` 逐行注入，**可以覆盖 `ro.
 | `persist.security.adbinput=1` | 允许 adb 模拟输入。这是 **MIUI / HyperOS** 属性，其它 ROM 不识别（无害） | 可删 |
 | `persist.security.adbinstall=1` | 允许 adb 安装应用，同上为 MIUI 属性 | 可删 |
 | `persist.security.uks_opened=1` | 来源不明，随参考模块一并带入 | 可删 |
-| `ro.secure=0` | 放开 adbd 权限判定，部分 ROM 上 adbd 会以 root 身份运行 | 视需要 |
+| `ro.secure=0` | 放开 adbd 权限判定（对 adbd 而言单独这一行已不改变运行身份，是否保 root 由 `service.adb.root` 说了算；其它组件可能参考它） | 可删 |
 | `ro.adb.secure=0` | **免 RSA 授权**：任何电脑连接都无需在手机上确认 | 见风险 |
+| `service.adb.root=0` | **v2.1.0 新增，防首启崩溃**：显式告诉 adbd「开机直接降权为 shell」，不去 `setcon` 到 `u:r:su:s0`，避开三星 SELinux 拒绝导致的 SIGABRT | **不可删** |
+| `service.adb.tcp.port=5555` | **核心**。决定 adbd 监听 TCP 5555 | **不可删** |
 
 > `system.prop` 内刻意**不写 `#` 注释行**，避免任何解析歧义；裁剪时整行删除即可。
 >
-> 注意表格按「重要性」排序，**`service.adb.tcp.port=5555` 在文件里是最后一行**。不要用"删掉最后两行"这类说法 —— 那样会连核心行一起删掉，模块会完全失效。
+> 注意表格按「重要性」排序，**`service.adb.tcp.port=5555` 在文件里是最后一行**（`service.adb.root=0` 是倒数第二行）。不要用"删掉最后两行"这类说法 —— 那样会连核心行一起删掉，模块会完全失效。
 
 ### 只想保留 5555、不要免授权？
 
-删掉 **`ro.secure=0`** 和 **`ro.adb.secure=0`** 这两行（文件里位于倒数第 3、2 行，不在末尾），5555 照常工作，但连接时手机需确认一次 RSA 指纹：
+删掉 **`ro.secure=0`** 和 **`ro.adb.secure=0`** 这两行（用下面的命令定位，别按行号硬记），5555 照常工作，但连接时手机需确认一次 RSA 指纹：
 
 ```sh
 # 定位这两行的行号后手动删除
@@ -179,6 +216,7 @@ $ adb connect <你的手机IP>:5555     # 无需授权，直接拿到 shell
 ```
 --- adb_tcp5555 ---
 service.adb.tcp.port = 5555
+service.adb.root     = 0
 ro.adb.secure        = 0
 persist.sys.usb.config = adb
 --- listening ---
@@ -206,6 +244,24 @@ tcp6  0  0  [::]:5555  [::]:*  LISTEN
 3. **看属性**：`getprop service.adb.tcp.port` 应为 `5555`。为空说明注入失败 → 检查是否被同名模块或厂商脚本覆盖
 4. **看端口**：`netstat -ltn | grep 5555`；属性为 `5555` 但端口不监听，通常意味着 adbd 本身没在运行（USB 调试被关）或已崩溃退出
 5. **同类模块冲突**：`adb_tcpip_unsec`、各类"ADB 增强"模块都会写同一个属性，**只保留一个**
+
+### 重启后要等 20 多秒才能连上（以为"5555 没生效"）
+
+很常见，而且和模块无关：adbd 在开机约 10 秒就已在 `[::]:5555` 监听，但**手机 WiFi 通常要开机 20~25 秒后才关联并拿到 IP**。在此之前从电脑 `adb connect` 必然是超时/拒绝，看起来就像端口没开。判断方法：等手机 WiFi 图标出现后再连；或手机上 `su -c 'netstat -ltn | grep 5555'` 看端口其实早就在听。另外如果走 Tailscale / EasyTier / 其它 mesh 地址（`100.64.0.0/10` 等），隧道建立比 WiFi 更晚，要再等几秒。
+
+### 开机后 `adbd` 崩溃、留下 tombstone（v2.0.0 及更早版本 / `adbd_tcpip_unsec`）
+
+日志里能看到 `main.cpp:166] Could not set SELinux context` + `avc: denied { setcurrent } ... comm="adbd"`，`/data/tombstones/` 里多一个 `adbd --root_seclabel=u:r:su:s0` 的崩溃记录。这是 `ro.secure=0` 且 `service.adb.root` 为空时 adbd 想 `setcon` 到 `u:r:su:s0` 被三星 SELinux 拒绝所致，靠 init 0.5 秒后自动重启第二个 adbd 才恢复。**v2.1.0 起已通过 `service.adb.root=0` 消除**，升级后开机不应再出现。
+
+### 是否被别的模块挡了 5555（`adb_tls5555` 等）
+
+若同时启用过 `adb_tls5555`（或其它做端口守卫的模块），它可能用 iptables 只放行私网来源、DROP 其它来源（如 mesh 的 `100.64.0.0/10`），或把某个外部端口 NAT 转发到 TLS 端口，表现是"本机 `netstat` 看 5555 在听、但从某台电脑就是连不上"。排查：
+
+```sh
+su -c 'iptables -S | grep 5555; iptables -t nat -S | grep 5555'
+```
+
+有规则就说明是防火墙/转发所为，与本模块无关。**不要同时启用两个 ADB 端口模块**；`adb_tls5555` 停用后若想重新启用，记得删掉它的 `disable` 与 `.failcount`（否则 `service.sh` 一看 failcount≥1 会立刻自我禁用）。
 
 ### 能连上但显示 `unauthorized`
 
@@ -246,11 +302,11 @@ $ netstat -ltn | grep 5555
 |---|---|
 | Magisk | 20.4+ 可用；「操作」按钮需 27+ |
 | KernelSU / APatch | 支持 `system.prop` 与 `action.sh` |
-| Android 版本 | 实测 Android 14；更早/更晚版本取决于 ROM 是否保留 `service.adb.tcp.port` 属性触发器 |
+| Android 版本 | 实测 Android 14（三星 OneUI 14）；更早/更晚版本取决于 ROM 是否保留 `service.adb.tcp.port` 属性触发器（三星 OneUI 14 实测**没有**，所以完全依赖 adbd 启动时属性已就位 + `service.sh` 多轮复核） |
 | 传输安全 | **明文**，不加密。抓包可见全部流量 |
 | 认证 | 默认无（`ro.adb.secure=0`） |
 | 监听地址 | `[::]:5555`，即对设备所有网卡开放，包括 IPv6 |
-| 属性覆盖 | 少数 ROM 会在 `post-fs-data` 之后回写 USB 相关属性，此时 `service.sh` 的兜底复检会补一次 |
+| 属性覆盖 | 少数 ROM 会在 `post-fs-data` 之后回写 USB 相关属性，此时 `service.sh` 的多轮复核会在 +5~+105 秒发现并补救（最多两次重启 adbd） |
 
 ---
 
@@ -263,7 +319,7 @@ $ python tools/build.py --out dist
 
 脚本会：统一换行符为 LF 并剥掉 BOM → 把模块必需文件平铺打进 zip 根目录 → 给 `.sh` 显式写入 `0755` 权限 → 校验 CRC、根目录结构和权限位。
 
-产物名取自 `module.prop` 的 `id` 与 `version`，当前为 `adb_tcp5555-v2.0.0.zip`。
+产物名取自 `module.prop` 的 `id` 与 `version`，当前为 `adb_tcp5555-v2.1.0.zip`。
 
 两个容易致命的细节，脚本已代为处理：
 
