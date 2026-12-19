@@ -104,6 +104,20 @@ tcp6  0  0  [::]:5555  [::]:*  LISTEN
 
 本模块的属性组合参考了社区模块 `adbd_tcpip_unsec`，v2.0.0 与其 `system.prop` 语义逐行一致，v2.1.0 额外补了 `service.adb.root=0`（原版无此行，同样会在三星原厂 SELinux 上首启崩溃）；差异还在工程化外围（多轮兜底复检 / 日志 / 操作按钮 / 卸载清理）。
 
+v2.1.0 在同一台 SCG23 上重启复核（2026-12-19）：
+
+```
+ro.boottime.adbd = 9973977287        # 开机 9.97 秒 adbd 首次启动，一次成功
+logcat: I/adbd: adbd listening on tcp:5555
+        I/adbd: adbd started          # 无 "Could not set SELinux context"、无 SIGABRT
+/data/tombstones/                     # 无新增 adbd 崩溃记录
+adbd 进程 Uid = 2000 (shell)           # service.adb.root=0 生效，未再走 root/setcon
+adb_tcp.log:
+  17:52:13 ===== service.sh 启动 =====
+  17:52:24 prop: service.adb.tcp.port=5555 service.adb.root=0 ro.adb.secure=0 usb.config=adb adbd=[5347]
+  17:54:09 OK: tcp:5555 已监听（adbd 首次启动即为 TCP 模式，本次未重启 adbd）
+```
+
 ---
 
 ## 安装
